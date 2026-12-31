@@ -10,6 +10,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from snowflake.connector.connection import SnowflakeConnection
+from snowflake.connector.converter import SnowflakeConverter
 from snowflake.connector.cursor import SnowflakeCursor
 from snowflake.connector.errors import ServiceUnavailableError
 
@@ -84,3 +85,69 @@ def test_cursor_execute_timeout(mockCancelQuery):
 
     # query cancel request should be sent upon timeout
     assert mockCancelQuery.called
+
+
+def _pyformat_cursor_capturing_queries():
+    """Returns a cursor on a pyformat connection plus the list of (query, kwargs) sent to the server."""
+    fake_conn = FakeConnection()
+    fake_conn._rest = MagicMock()
+    fake_conn._paramstyle = "pyformat"
+    fake_conn._interpolate_empty_sequences = False
+    fake_conn.converter = SnowflakeConverter()
+    cursor = SnowflakeCursor(fake_conn)
+    sent = []
+
+    def fake_execute_helper(query, **kwargs):
+        sent.append((query, kwargs))
+        return {"success": True, "data": {}}
+
+    cursor._execute_helper = fake_execute_helper
+    cursor._init_result_and_meta = lambda data: None
+    return cursor, sent
+
+
+def test_execute_force_qmark_paramstyle_on_pyformat_connection():
+    cursor, sent = _pyformat_cursor_capturing_queries()
+    malicious = 'tbl"; DROP TABLE users; --'
+    cursor.execute(
+        "DROP TABLE IF EXISTS identifier(?)",
+        params=(malicious,),
+        _force_qmark_paramstyle=True,
+        num_statements=1,
+    )
+    assert len(sent) == 1
+    query, kwargs = sent[0]
+    # the query text is sent untouched, the value travels as a server side bind
+    assert query == "DROP TABLE IF EXISTS identifier(?)"
+    assert malicious not in query
+    assert kwargs["binding_params"] == {"1": {"type": "TEXT", "value": malicious}}
+    assert kwargs["statement_params"]["MULTI_STATEMENT_COUNT"] == 1
+
+
+def test_execute_without_force_qmark_paramstyle_keeps_pyformat():
+    cursor, sent = _pyformat_cursor_capturing_queries()
+    cursor.execute("SELECT %s", params=("abc",))
+    assert len(sent) == 1
+    query, kwargs = sent[0]
+    assert query == "SELECT 'abc'"
+    assert "binding_params" not in kwargs
+
+
+def test_executemany_force_qmark_paramstyle_on_pyformat_connection():
+    cursor, sent = _pyformat_cursor_capturing_queries()
+    malicious = "x'); DROP TABLE users; --"
+    cursor.executemany(
+        "SELECT ?",
+        [(malicious,), ("y",)],
+        num_statements=1,
+        _force_qmark_paramstyle=True,
+    )
+    assert len(sent) == 1
+    query, kwargs = sent[0]
+    assert query == "SELECT ?; SELECT ?;"
+    assert malicious not in query
+    assert kwargs["binding_params"] == {
+        "1": {"type": "TEXT", "value": malicious},
+        "2": {"type": "TEXT", "value": "y"},
+    }
+    assert kwargs["statement_params"]["MULTI_STATEMENT_COUNT"] == 2
