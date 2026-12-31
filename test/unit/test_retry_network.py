@@ -470,3 +470,38 @@ def test_retry_request_timeout(mockSessionRequest, next_action_result):
     # 13 seconds should be enough for authenticator to attempt thrice
     # however, loosen restrictions to avoid thread scheduling causing failure
     assert 1 < mockSessionRequest.call_count < 5
+
+
+def test_handle_unknown_error_masks_url_and_headers(caplog, monkeypatch):
+    """SNOW-3675590: the "Hanging?" ERROR line and the error handed to the
+    errorhandler must not carry credentials from the request URL or headers."""
+    # Check the call site itself, not the default-on SecretMaskingFilter.
+    monkeypatch.setenv("SNOWFLAKE_DISABLE_LOG_SECRET_MASKING", "true")
+    connection = mock_connection()
+    connection.errorhandler = Mock(return_value=None)
+
+    rest = SnowflakeRestful(
+        host="testaccount.snowflakecomputing.com", port=443, connection=connection
+    )
+
+    secret_sig = "AbCdEfGh0123456789xyzSIG"
+    secret_token = "secretSessionToken0123456789"
+    full_url = (
+        "https://acct.blob.core.windows.net/results/data_0_0_1"
+        f"?sv=2021-08-06&sig={secret_sig}"
+    )
+    headers = {"Authorization": f'Snowflake Token="{secret_token}"'}
+
+    with caplog.at_level(logging.ERROR, logger="snowflake.connector.network"):
+        rest._handle_unknown_error("POST", full_url, headers, None, connection)
+
+    assert "Failed to get the response. Hanging?" in caplog.text
+    assert secret_sig not in caplog.text
+    assert secret_token not in caplog.text
+    assert "sig=****" in caplog.text
+
+    error_value = connection.errorhandler.call_args[0][3]
+    assert secret_sig not in error_value["msg"]
+    assert "sig=****" in error_value["msg"]
+    # the caller's headers are left untouched
+    assert headers == {"Authorization": f'Snowflake Token="{secret_token}"'}
