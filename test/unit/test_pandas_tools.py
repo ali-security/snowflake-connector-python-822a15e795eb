@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import re
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -215,3 +215,144 @@ def test_write_pandas_on_error_injection(fake_pandas):
     query, _, binds = copy_into[0]
     assert query.endswith("ON_ERROR=?")
     assert binds == ['"TBL"', on_error]
+
+
+def _get_executed_sqls(conn):
+    return [query for query, _, _ in conn.sent]
+
+
+class TestWritePandasSqlQuoting:
+    """SNOW-3833768 / SNOW-4063884: column names must not be interpolated as raw SQL."""
+
+    def test_unquoted_identifier_rejects_sql_metacharacters(self):
+        from snowflake.connector import ProgrammingError
+        from snowflake.connector.pandas_tools import _sql_column_identifier
+
+        with pytest.raises(ProgrammingError, match="Invalid unquoted identifier"):
+            _sql_column_identifier("x INT) AS SELECT 1 --", quote_identifiers=False)
+        with pytest.raises(ProgrammingError, match="Invalid unquoted identifier"):
+            _sql_column_identifier('a"b', quote_identifiers=False)
+        assert _sql_column_identifier("ok_col$1", quote_identifiers=False) == "ok_col$1"
+
+    def test_quoted_identifier_escapes_internal_quotes(self):
+        from snowflake.connector.pandas_tools import _sql_column_identifier
+
+        assert _sql_column_identifier('a"b', quote_identifiers=True) == '"a""b"'
+        assert (
+            _sql_column_identifier("x INT) AS SELECT 1 --", quote_identifiers=True)
+            == '"x INT) AS SELECT 1 --"'
+        )
+
+    @patch(
+        "snowflake.connector.pandas_tools._create_temp_stage", return_value="tmp_stage"
+    )
+    def test_copy_sql_quotes_parquet_path_with_internal_quotes(
+        self, mock_stage, fake_pandas
+    ):
+        from snowflake.connector.pandas_tools import write_pandas
+
+        conn = _FakeServerConnection(['a"b'], 1)
+        write_pandas(
+            conn, _FakeDataFrame(['a"b'], 1), "test_table", quote_identifiers=True
+        )
+
+        copy_sql = next(s for s in _get_executed_sqls(conn) if "COPY INTO" in s)
+        assert '$1:"a""b"' in copy_sql
+        assert '$1:"a"b"' not in copy_sql
+        assert '("a""b")' in copy_sql
+
+    @patch(
+        "snowflake.connector.pandas_tools._create_temp_stage", return_value="tmp_stage"
+    )
+    def test_copy_sql_always_quotes_parquet_path_when_unquoted_aliases(
+        self, mock_stage, fake_pandas
+    ):
+        from snowflake.connector.pandas_tools import write_pandas
+
+        conn = _FakeServerConnection(["ab"], 1)
+        write_pandas(
+            conn, _FakeDataFrame(["ab"], 1), "test_table", quote_identifiers=False
+        )
+
+        copy_sql = next(s for s in _get_executed_sqls(conn) if "COPY INTO" in s)
+        assert '$1:"ab"' in copy_sql
+        assert "(ab)" in copy_sql
+        assert '("ab")' not in copy_sql
+
+    @patch(
+        "snowflake.connector.pandas_tools._create_temp_stage", return_value="tmp_stage"
+    )
+    def test_quote_identifiers_false_rejects_injection_column_before_execute(
+        self, mock_stage, fake_pandas
+    ):
+        from snowflake.connector import ProgrammingError
+        from snowflake.connector.pandas_tools import write_pandas
+
+        columns = ["x INT) AS SELECT * FROM secrets --"]
+        conn = _FakeServerConnection(columns, 1)
+        with pytest.raises(ProgrammingError, match="Invalid unquoted identifier"):
+            write_pandas(
+                conn,
+                _FakeDataFrame(columns, 1),
+                "test_table",
+                quote_identifiers=False,
+                auto_create_table=True,
+            )
+        assert _get_executed_sqls(conn) == []
+        mock_stage.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "auto_create_table,overwrite",
+    [(False, False), (False, True), (True, False), (True, True)],
+)
+def test_write_pandas_unquoted_column_name_injection(
+    fake_pandas, auto_create_table, overwrite
+):
+    # with quote_identifiers=False a column name carrying SQL is rejected before any
+    # statement (temp stage, PUT, CREATE TABLE, COPY INTO) reaches the server
+    columns = ["a", f"b{INJECTION}"]
+    conn = _FakeServerConnection(columns, 1)
+    with pytest.raises(ProgrammingError, match="Invalid unquoted identifier"):
+        pandas_tools.write_pandas(
+            conn,
+            _FakeDataFrame(columns, 1),
+            "TBL",
+            quote_identifiers=False,
+            auto_create_table=auto_create_table,
+            overwrite=overwrite,
+        )
+    assert conn.sent == []
+
+
+@pytest.mark.parametrize(
+    "auto_create_table,overwrite",
+    [(False, False), (False, True), (True, False), (True, True)],
+)
+def test_write_pandas_quoted_column_name_injection(
+    fake_pandas, auto_create_table, overwrite
+):
+    # with quote_identifiers=True a column name breaking out of its double quotes
+    # stays one escaped identifier in every statement it is interpolated into
+    column = f'b"{INJECTION}'
+    escaped = '"b""' + INJECTION + '"'
+    conn = _FakeServerConnection(["a", column], 1)
+    success, _, _, _ = pandas_tools.write_pandas(
+        conn,
+        _FakeDataFrame(["a", column], 1),
+        "TBL",
+        auto_create_table=auto_create_table,
+        overwrite=overwrite,
+    )
+    assert success
+    copy_sql = next(q for q in _get_executed_sqls(conn) if q.startswith("COPY INTO"))
+    assert f'("a",{escaped})' in copy_sql
+    assert f"$1:{escaped}" in copy_sql
+    for query in _get_executed_sqls(conn):
+        # the payload only ever appears inside the escaped identifier
+        assert query.count(INJECTION) == query.count(escaped), query
+    if auto_create_table:
+        create_sql = next(
+            q for q in _get_executed_sqls(conn) if "TABLE IF NOT EXISTS" in q
+        )
+        assert f"{escaped} NUMBER(38,0)" in create_sql
