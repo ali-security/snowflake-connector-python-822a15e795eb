@@ -513,3 +513,82 @@ def test_expired_detection():
             with pytest.raises(ProgrammingError):
                 cur.execute("select 1;")
     assert conn.expired
+
+
+@pytest.fixture
+def no_ocsp_cache_server_url_env():
+    """Runs a test without SF_OCSP_RESPONSE_CACHE_SERVER_URL in the environment
+    and restores the original state afterwards, even if the test wrote it."""
+    name = "SF_OCSP_RESPONSE_CACHE_SERVER_URL"
+    saved = os.environ.pop(name, None)
+    try:
+        yield
+    finally:
+        os.environ.pop(name, None)
+        if saved is not None:
+            os.environ[name] = saved
+
+
+@pytest.mark.skipolddriver
+@pytest.mark.parametrize(
+    "host",
+    [
+        "testaccount.us-east-1.privatelink.snowflakecomputing.com",
+        # A host that ends with the PrivateLink domain but whose URL authority
+        # would be cut short at '#' and resolve to an unrelated name.
+        "attacker.example#.privatelink.snowflakecomputing.com",
+    ],
+)
+def test_privatelink_connect_does_not_set_process_wide_ocsp_cache_url(
+    no_ocsp_cache_server_url_env, mock_post_requests, host
+):
+    """SNOW-3675581: connecting to a PrivateLink host must not write the
+    process-global SF_OCSP_RESPONSE_CACHE_SERVER_URL; the cache URL is derived
+    per connection inside OCSPServer, so one connection's host cannot redirect
+    the OCSP cache server every other connection in the process uses."""
+    fake_connector(host=host)
+
+    assert os.getenv("SF_OCSP_RESPONSE_CACHE_SERVER_URL") is None
+
+
+@pytest.mark.skipolddriver
+def test_connect_keeps_operator_ocsp_cache_url(monkeypatch, mock_post_requests):
+    """An operator-set SF_OCSP_RESPONSE_CACHE_SERVER_URL is honored and is not
+    removed from the environment by a (non-PrivateLink) connection."""
+    operator_url = "http://ocsp.operator.example/ocsp_response_cache.json"
+    monkeypatch.setenv("SF_OCSP_RESPONSE_CACHE_SERVER_URL", operator_url)
+
+    fake_connector()
+
+    assert os.getenv("SF_OCSP_RESPONSE_CACHE_SERVER_URL") == operator_url
+
+
+@pytest.mark.skipolddriver
+@pytest.mark.parametrize(
+    "host",
+    [
+        "attacker.example#.privatelink.snowflakecomputing.com",
+        "attacker.example/.privatelink.snowflakecomputing.com",
+        "acct.privatelink.snowflakecomputing.com.unrelated.example",
+    ],
+)
+def test_setup_ocsp_privatelink_rejects_untrusted_host(
+    no_ocsp_cache_server_url_env, host
+):
+    """setup_ocsp_privatelink only derives the OCSP cache URL from a genuine
+    PrivateLink host; anything else leaves the environment untouched."""
+    snowflake.connector.SnowflakeConnection.setup_ocsp_privatelink(None, host)
+
+    assert os.getenv("SF_OCSP_RESPONSE_CACHE_SERVER_URL") is None
+
+
+@pytest.mark.skipolddriver
+def test_setup_ocsp_privatelink_uses_normalized_host(no_ocsp_cache_server_url_env):
+    snowflake.connector.SnowflakeConnection.setup_ocsp_privatelink(
+        None, "TESTACCOUNT.US-EAST-1.PRIVATELINK.snowflakecomputing.com"
+    )
+
+    assert (
+        os.getenv("SF_OCSP_RESPONSE_CACHE_SERVER_URL")
+        == "http://ocsp.testaccount.us-east-1.privatelink.snowflakecomputing.com/ocsp_response_cache.json"
+    )

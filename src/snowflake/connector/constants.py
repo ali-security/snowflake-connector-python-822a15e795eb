@@ -412,6 +412,22 @@ AZURE_CHUNK_SIZE = 4 * megabyte
 
 DAY_IN_SECONDS = 60 * 60 * 24
 
+# Recognized Snowflake host suffixes, used whenever a host is about to be turned
+# into the authority of a URL the connector builds itself (OCSP cache-URL
+# derivation). Matching against these suffixes is done on a label boundary (the
+# candidate host must equal a suffix or end in f".{suffix}"), and the suffixes
+# pin the TLD to the connector's supported Snowflake TLDs. Matching is anchored
+# to a label boundary at the end of the host, so only the listed suffixes and
+# their subdomains are recognized.
+# Allowed: snowflakecomputing.com, snowflakecomputing.cn, snowflakecomputing.mil
+# (BCAP/DoD), <subdomain>.snowflakecomputing.com (incl. privatelink), etc.
+# Matching helpers live in _host_util so every subsystem shares one rule.
+_SNOWFLAKE_ALLOWED_HOST_SUFFIXES = (
+    "snowflakecomputing.com",
+    "snowflakecomputing.cn",
+    "snowflakecomputing.mil",
+)
+
 # TODO: all env variables definitions should be here
 ENV_VAR_PARTNER = "SF_PARTNER"
 ENV_VAR_TEST_MODE = "SNOWFLAKE_TEST_MODE"
