@@ -5,13 +5,27 @@
 
 from __future__ import annotations
 
+import copy
+import datetime
+import io
+import json
 import logging
 import os
+import pickle
 import platform
 import time
 from concurrent.futures.thread import ThreadPoolExecutor
 from os import environ, path
 from unittest import mock
+
+import asn1crypto.x509
+from asn1crypto import ocsp
+from asn1crypto import x509 as asn1crypto509
+from cryptography import x509
+from cryptography.hazmat.backends import default_backend
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.asymmetric import rsa
+from cryptography.hazmat.primitives.serialization import Encoding
 
 try:
     from snowflake.connector.util_text import random_string
@@ -66,6 +80,40 @@ TARGET_HOSTS = [
 ]
 
 THIS_DIR = path.dirname(path.realpath(__file__))
+
+
+def create_x509_cert(hash_algorithm):
+    # Generate a private key
+    private_key = rsa.generate_private_key(
+        public_exponent=65537, key_size=1024, backend=default_backend()
+    )
+
+    # Generate a public key
+    public_key = private_key.public_key()
+
+    # Create a certificate
+    subject = x509.Name(
+        [
+            x509.NameAttribute(x509.NameOID.COUNTRY_NAME, "US"),
+        ]
+    )
+
+    issuer = subject
+
+    return (
+        x509.CertificateBuilder()
+        .subject_name(subject)
+        .issuer_name(issuer)
+        .public_key(public_key)
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(datetime.datetime.now())
+        .not_valid_after(datetime.datetime.now() + datetime.timedelta(days=365))
+        .add_extension(
+            x509.SubjectAlternativeName([x509.DNSName("example.com")]),
+            critical=False,
+        )
+        .sign(private_key, hash_algorithm, default_backend())
+    )
 
 
 @pytest.fixture(autouse=True)
@@ -546,3 +594,208 @@ def test_building_new_retry():
     )
 
     del os.environ["SF_OCSP_ACTIVATE_NEW_ENDPOINT"]
+
+
+@pytest.mark.skipolddriver
+def test_json_cache_serialization_and_deserialization(tmpdir):
+    from snowflake.connector.ocsp_snowflake import (
+        OCSPResponseValidationResult,
+        _OCSPResponseValidationResultCache,
+    )
+
+    cache_path = os.path.join(tmpdir, "cache.json")
+    cert = asn1crypto509.Certificate.load(
+        create_x509_cert(hashes.SHA256()).public_bytes(Encoding.DER)
+    )
+    cert_id = ocsp.CertId(
+        {
+            "hash_algorithm": {"algorithm": "sha1"},  # Minimal hash algorithm
+            "issuer_name_hash": b"\0" * 20,  # Placeholder hash
+            "issuer_key_hash": b"\0" * 20,  # Placeholder hash
+            "serial_number": 1,  # Minimal serial number
+        }
+    )
+    test_cache = _OCSPResponseValidationResultCache(file_path=cache_path)
+    test_cache[(b"key1", b"key2", b"key3")] = OCSPResponseValidationResult(
+        exception=None,
+        issuer=cert,
+        subject=cert,
+        cert_id=cert_id,
+        ocsp_response=b"response",
+        ts=0,
+        validated=True,
+    )
+
+    def verify(verify_method, write_cache):
+        with io.BytesIO() as byte_stream:
+            byte_stream.write(write_cache._serialize())
+            byte_stream.seek(0)
+            read_cache = _OCSPResponseValidationResultCache._deserialize(byte_stream)
+            assert len(write_cache) == len(read_cache)
+            verify_method(write_cache, read_cache)
+
+    def verify_happy_path(origin_cache, loaded_cache):
+        for (key1, value1), (key2, value2) in zip(
+            origin_cache.items(), loaded_cache.items()
+        ):
+            assert key1 == key2
+            for sub_field1, sub_field2 in zip(value1, value2):
+                assert isinstance(sub_field1, type(sub_field2))
+                if isinstance(sub_field1, asn1crypto.x509.Certificate):
+                    for attr in [
+                        "issuer",
+                        "subject",
+                        "serial_number",
+                        "not_valid_before",
+                        "not_valid_after",
+                        "hash_algo",
+                    ]:
+                        assert getattr(sub_field1, attr) == getattr(sub_field2, attr)
+                elif isinstance(sub_field1, asn1crypto.ocsp.CertId):
+                    for attr in [
+                        "hash_algorithm",
+                        "issuer_name_hash",
+                        "issuer_key_hash",
+                        "serial_number",
+                    ]:
+                        assert sub_field1.native[attr] == sub_field2.native[attr]
+                else:
+                    assert sub_field1 == sub_field2
+
+    def verify_none(origin_cache, loaded_cache):
+        for (key1, value1), (key2, value2) in zip(
+            origin_cache.items(), loaded_cache.items()
+        ):
+            assert key1 == key2 and value1 == value2
+
+    def verify_exception(_, loaded_cache):
+        """All cached exceptions are deserialized as RevocationCheckError (no dynamic import)."""
+        exc_1 = loaded_cache[(b"key1", b"key2", b"key3")].exception
+        exc_2 = loaded_cache[(b"key4", b"key5", b"key6")].exception
+        exc_3 = loaded_cache[(b"key7", b"key8", b"key9")].exception
+        assert (
+            isinstance(exc_1, RevocationCheckError)
+            and exc_1.raw_msg == "error"
+            and exc_1.errno == 1
+        )
+        assert isinstance(exc_2, RevocationCheckError)
+        assert exc_2.raw_msg == "value error"
+        assert isinstance(exc_3, RevocationCheckError)
+        assert exc_3.raw_msg == "json error: line 1 column 1 (char 0)"
+
+    verify(verify_happy_path, copy.deepcopy(test_cache))
+
+    origin_cache = copy.deepcopy(test_cache)
+    origin_cache[(b"key1", b"key2", b"key3")] = OCSPResponseValidationResult(
+        None, None, None, None, None, None, False
+    )
+    verify(verify_none, origin_cache)
+
+    origin_cache = copy.deepcopy(test_cache)
+    origin_cache.update(
+        {
+            (b"key1", b"key2", b"key3"): OCSPResponseValidationResult(
+                exception=RevocationCheckError(msg="error", errno=1),
+            ),
+            (b"key4", b"key5", b"key6"): OCSPResponseValidationResult(
+                exception=ValueError("value error"),
+            ),
+            (b"key7", b"key8", b"key9"): OCSPResponseValidationResult(
+                exception=json.JSONDecodeError("json error", "doc", 0)
+            ),
+        }
+    )
+    verify(verify_exception, origin_cache)
+
+
+@pytest.mark.skipolddriver
+def test_ocsp_response_validation_cache_does_not_unpickle(tmpdir):
+    """A pickle payload planted in the OCSP response validation cache file must never be executed."""
+    from snowflake.connector.ocsp_snowflake import (
+        OCSP_RESPONSE_VALIDATION_CACHE,
+        _OCSPResponseValidationResultCache,
+    )
+
+    # the module level cache must be the JSON backed cache, stored in a file that
+    # an older pickle based connector does not share
+    if isinstance(OCSP_RESPONSE_VALIDATION_CACHE, SFDictFileCache):
+        assert isinstance(
+            OCSP_RESPONSE_VALIDATION_CACHE, _OCSPResponseValidationResultCache
+        )
+        assert OCSP_RESPONSE_VALIDATION_CACHE.file_path.endswith(
+            "ocsp_response_validation_cache.json"
+        )
+
+    marker = os.path.join(str(tmpdir), "pwned_by_pickle")
+
+    class _Exploit:
+        def __reduce__(self):
+            return os.mkdir, (marker,)
+
+    cache_path = os.path.join(str(tmpdir), "ocsp_response_validation_cache.json")
+    with open(cache_path, "wb") as f:
+        f.write(pickle.dumps(_Exploit()))
+
+    # loading happens in the constructor when the cache file already exists
+    loaded_cache = _OCSPResponseValidationResultCache(file_path=cache_path)
+    assert not os.path.exists(marker)
+    assert len(loaded_cache) == 0
+    # an explicit reload must not run the payload either
+    assert loaded_cache.load() is False
+    assert not os.path.exists(marker)
+
+
+@pytest.mark.skipolddriver
+def test_ocsp_response_validation_cache_does_not_import_cached_exception_class(
+    tmpdir,
+):
+    """A JSON cache entry naming an arbitrary callable as exception class must not be imported or called."""
+    from snowflake.connector.errorcode import ER_OCSP_RESPONSE_LOAD_FAILURE
+    from snowflake.connector.ocsp_snowflake import (
+        OCSPResponseValidationResult,
+        _OCSPResponseValidationResultCache,
+    )
+
+    marker = os.path.join(str(tmpdir), "pwned_by_exception_class")
+    malicious_entry = json.dumps(
+        {
+            "exception": {"class": "mkdir", "module": "os", "msg": marker},
+            "issuer": None,
+            "subject": None,
+            "cert_id": None,
+            "ocsp_response": None,
+            "ts": 0,
+            "validated": False,
+        }
+    )
+
+    result = OCSPResponseValidationResult._deserialize(malicious_entry)
+    assert not os.path.exists(marker)
+    assert isinstance(result.exception, RevocationCheckError)
+    assert result.exception.raw_msg == marker
+    assert result.exception.errno == ER_OCSP_RESPONSE_LOAD_FAILURE
+
+    # the same payload planted in a cache file on disk is loaded without running it
+    cache_path = os.path.join(str(tmpdir), "ocsp_response_validation_cache.json")
+    expiry = datetime.datetime.now() + datetime.timedelta(hours=1)
+    with open(cache_path, "w") as f:
+        json.dump(
+            {
+                "cache_keys": [["a2V5MQ==", "a2V5Mg==", "a2V5Mw=="]],
+                "cache_items": [[expiry.isoformat(), malicious_entry]],
+                "entry_lifetime": 3600,
+                "file_path": cache_path,
+                "file_timeout": 0,
+                "last_loaded": None,
+                "telemetry": {"hit": 0, "miss": 0, "expiration": 0, "size": 1},
+                "connector_version": "3.10.1",
+            },
+            f,
+        )
+    loaded_cache = _OCSPResponseValidationResultCache(file_path=cache_path)
+    assert not os.path.exists(marker)
+    assert len(loaded_cache) == 1
+    cached_exception = loaded_cache[(b"key1", b"key2", b"key3")].exception
+    assert isinstance(cached_exception, RevocationCheckError)
+    assert cached_exception.raw_msg == marker
+    assert not os.path.exists(marker)
